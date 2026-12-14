@@ -1,0 +1,500 @@
+from pathlib import Path
+import csv
+import numpy as np
+from scipy.optimize import brentq
+import matplotlib.pyplot as plt
+
+
+# ==============================================================================
+# 1. KONFIGURASI PARAMETER FISIKA & GEOMETRI (MUDAH DIMODIFIKASI)
+# ==============================================================================
+CONFIG = {
+    # Sifat fisika fluida (air bersih pada T = 27 deg C, Munson et al. 2013)
+    "rho": 996.5,              # Massa jenis air (kg/m^3)
+    "mu": 8.52e-4,             # Viskositas dinamik air (Pa.s)
+    "g": 9.81,                 # Percepatan gravitasi standar (m/s^2)
+
+    # Parameter geometri pipa dan tandon (SNI & Desain Studi Kasus)
+    "epsilon": 1.5e-6,         # Kekasaran absolut pipa PVC (m)
+    "L": 18.0,                 # Panjang total jalur pipa isap & dorong (m)
+    "delta_z": 8.0,            # Beda elevasi muka air ke inlet tandon (m)
+    "V_tandon": 1.0,           # Kapasitas tandon atas (m^3) = 1000 L
+
+    # Koefisien kerugian minor (Munson et al. 2013; Abdalla & Al-Khateeb 2021)
+    "K_elbow": 0.90,           # Koefisien kerugian elbow 90 deg standar (-)
+    "K_foot": 2.00,            # Koefisien kerugian foot valve & saringan (-)
+    "K_exit": 1.00,            # Koefisien kerugian keluaran pipa ke tandon (-)
+
+    # Karakteristik pompa sentrifugal seri GP-129JXK (125 W)
+    "H0": 24.0,                # Shut-off head pompa (m)
+    "a": 1.45e7,               # Koefisien kuadratik kurva pompa (s^2/m^5)
+    "P_listrik": 125.0,        # Daya input listrik nominal pompa (W)
+
+    # Skenario baseline & variasi eksperimen
+    "D_baseline": 0.016,       # Diameter dalam baseline: 1/2 inci (m)
+    "N_elbow_baseline": 6,     # Jumlah elbow baseline (buah)
+    "D_variasi": {
+        "1/2 inci (16 mm)": 0.016,
+        "3/4 inci (21 mm)": 0.021,
+        "1 inci (27 mm)": 0.027,
+    },
+    "N_elbow_variasi": [2, 6, 10],
+
+    # Parameter numerik solver
+    "tol_colebrook": 1e-10,    # Toleransi konvergensi |Delta(1/sqrt(f))|
+    "max_iter_colebrook": 100, # Batas maksimum iterasi Newton-Raphson
+    "tol_brentq": 1e-12,       # Toleransi akar debit Brent (m^3/s)
+    "output_dir": "output",    # Direktori keluaran grafik & CSV
+}
+
+
+# ==============================================================================
+# 2. MODUL KARAKTERISASI ALIRAN
+# ==============================================================================
+def hitung_kecepatan(Q: float, D: float) -> float:
+    """Menghitung kecepatan rata-rata fluida dalam pipa (m/s)."""
+    luas_pipa = 0.25 * np.pi * D**2
+    return Q / luas_pipa
+
+
+def hitung_reynolds(Q: float, D: float, rho: float, mu: float) -> float:
+    """Menghitung bilangan Reynolds tak berdimensi."""
+    return (4.0 * rho * Q) / (np.pi * mu * D)
+
+
+# ==============================================================================
+# 3. MODUL FAKTOR GESEKAN DARCY (f)
+# ==============================================================================
+def hitung_f_haaland(Re: float, D: float, epsilon: float) -> float:
+    """Menghitung faktor gesekan Darcy eksplisit menggunakan persamaan Haaland."""
+    if Re < 2300.0:
+        return 64.0 / Re
+    rel_roughness = epsilon / D
+    inv_sqrt_f = -1.8 * np.log10((rel_roughness / 3.7) ** 1.11 + 6.9 / Re)
+    return 1.0 / (inv_sqrt_f**2)
+
+
+def hitung_f_colebrook(
+    Re: float,
+    D: float,
+    epsilon: float,
+    tol: float = 1e-10,
+    max_iter: int = 100,
+) -> tuple[float, int]:
+    """
+    Menyelesaikan faktor gesekan Darcy:
+    - Laminar (Re < 2300): hukum Hagen-Poiseuille (f = 64/Re)
+    - Transisi/Turbulen (Re >= 2300): Colebrook-White via Newton-Raphson
+      dengan tebakan awal dari persamaan Haaland.
+
+    Mengembalikan (f, jumlah_iterasi).
+    """
+    if Re < 2300.0:
+        return 64.0 / Re, 0
+
+    f_init = hitung_f_haaland(Re, D, epsilon)
+    x = 1.0 / np.sqrt(f_init)  # Variabel iterasi x = 1 / sqrt(f)
+    term_eps = (epsilon / D) / 3.7
+    term_re = 2.51 / Re
+    ln10 = np.log(10.0)
+
+    for iterasi in range(1, max_iter + 1):
+        arg = term_eps + term_re * x
+        g_val = x + 2.0 * np.log10(arg)
+        dg_val = 1.0 + (2.0 / ln10) * (term_re / arg)
+        dx = -g_val / dg_val
+        x += dx
+        if abs(dx) < tol:
+            return 1.0 / (x**2), iterasi
+
+    raise RuntimeError(
+        f"Solver Colebrook-White tidak konvergen setelah {max_iter} iterasi (Re={Re:.2f})."
+    )
+
+
+# ==============================================================================
+# 4. MODUL KESETIMBANGAN ENERGI
+# ==============================================================================
+def hitung_head_pompa(Q: float, H0: float, a: float) -> float:
+    """Menghitung suplai head pompa sentrifugal H_pump(Q) = H0 - a*Q^2 (m)."""
+    return H0 - a * (Q**2)
+
+
+def hitung_head_sistem(
+    Q: float,
+    D: float,
+    N_elbow: int,
+    cfg: dict,
+    use_haaland: bool = False,
+    f_override: float | None = None,
+    K_minor_override: float | None = None,
+) -> float:
+    """Menghitung kebutuhan head sistem H_sys(Q) berdasarkan persamaan Darcy-Weisbach (m)."""
+    if K_minor_override is not None:
+        sum_K = K_minor_override
+    else:
+        sum_K = cfg["K_foot"] + N_elbow * cfg["K_elbow"] + cfg["K_exit"]
+
+    if f_override is not None:
+        f = f_override
+    else:
+        Re = hitung_reynolds(Q, D, cfg["rho"], cfg["mu"])
+        if use_haaland:
+            f = hitung_f_haaland(Re, D, cfg["epsilon"])
+        else:
+            f, _ = hitung_f_colebrook(
+                Re, D, cfg["epsilon"], cfg["tol_colebrook"], cfg["max_iter_colebrook"]
+            )
+
+    koef_dinamik = (8.0 * (Q**2)) / ((np.pi**2) * cfg["g"] * (D**4))
+    return cfg["delta_z"] + (f * (cfg["L"] / D) + sum_K) * koef_dinamik
+
+
+def selisih_head(
+    Q: float,
+    D: float,
+    N_elbow: int,
+    cfg: dict,
+    use_haaland: bool = False,
+    f_override: float | None = None,
+    K_minor_override: float | None = None,
+) -> float:
+    """Fungsi kesetimbangan energi F(Q) = H_pump(Q) - H_sys(Q) = 0."""
+    H_pump = hitung_head_pompa(Q, cfg["H0"], cfg["a"])
+    H_sys = hitung_head_sistem(
+        Q, D, N_elbow, cfg, use_haaland, f_override, K_minor_override
+    )
+    return H_pump - H_sys
+
+
+# ==============================================================================
+# 5. MODUL PENCARI AKAR (ROOT-FINDING) & KINERJA HIDRAULIK
+# ==============================================================================
+def cari_titik_operasi(
+    D: float,
+    N_elbow: int,
+    cfg: dict,
+    use_haaland: bool = False,
+    f_override: float | None = None,
+    K_minor_override: float | None = None,
+) -> dict:
+    """Mencari titik operasi (Q_op, H_op) dengan metode Brent dan menghitung kinerja sistem."""
+    Q_min = 1e-8
+    Q_max = float(np.sqrt(cfg["H0"] / cfg["a"]))
+
+    Q_op = brentq(
+        lambda q: selisih_head(
+            q, D, N_elbow, cfg, use_haaland, f_override, K_minor_override
+        ),
+        Q_min,
+        Q_max,
+        xtol=cfg["tol_brentq"],
+    )
+
+    H_op = hitung_head_pompa(Q_op, cfg["H0"], cfg["a"])
+    v_op = hitung_kecepatan(Q_op, D)
+    Re_op = hitung_reynolds(Q_op, D, cfg["rho"], cfg["mu"])
+
+    if f_override is not None:
+        f_op, n_iter = f_override, 0
+    elif use_haaland:
+        f_op, n_iter = hitung_f_haaland(Re_op, D, cfg["epsilon"]), 0
+    else:
+        f_op, n_iter = hitung_f_colebrook(
+            Re_op, D, cfg["epsilon"], cfg["tol_colebrook"], cfg["max_iter_colebrook"]
+        )
+
+    sum_K = (
+        K_minor_override
+        if K_minor_override is not None
+        else (cfg["K_foot"] + N_elbow * cfg["K_elbow"] + cfg["K_exit"])
+    )
+    koef_mayor = f_op * (cfg["L"] / D)
+    total_koef = koef_mayor + sum_K
+    fraksi_mayor = (koef_mayor / total_koef * 100.0) if total_koef > 0 else 0.0
+
+    t_isi_s = cfg["V_tandon"] / Q_op
+    P_hid = cfg["rho"] * cfg["g"] * Q_op * H_op
+    eta_tot = (P_hid / cfg["P_listrik"]) * 100.0
+    E_listrik_J = cfg["P_listrik"] * t_isi_s
+    E_listrik_kWh = E_listrik_J / 3.6e6
+
+    return {
+        "D_m": D,
+        "N_elbow": N_elbow,
+        "Q_op_m3s": Q_op,
+        "Q_op_Lmin": Q_op * 60000.0,
+        "H_op_m": H_op,
+        "v_ms": v_op,
+        "Re": Re_op,
+        "f": f_op,
+        "iter_colebrook": n_iter,
+        "sum_K": sum_K,
+        "koef_mayor": koef_mayor,
+        "fraksi_mayor_persen": fraksi_mayor,
+        "t_isi_s": t_isi_s,
+        "t_isi_min": t_isi_s / 60.0,
+        "P_hid_W": P_hid,
+        "eta_tot_persen": eta_tot,
+        "E_listrik_J": E_listrik_J,
+        "E_listrik_kWh": E_listrik_kWh,
+    }
+
+
+# ==============================================================================
+# 6. VERIFIKASI ANALITIK & UJI KONSISTENSI
+# ==============================================================================
+def jalankan_verifikasi(cfg: dict) -> None:
+    """Menjalankan 3 tahap verifikasi analitik dan uji konsistensi solver."""
+    D_base = cfg["D_baseline"]
+    N_base = cfg["N_elbow_baseline"]
+
+    print("=" * 78)
+    print("VERIFIKASI ANALITIK, UJI KONSISTENSI, DAN ANALISIS GALAT")
+    print("=" * 78)
+
+    # 1. Uji Batas Ideal Tanpa Gesekan (f = 0, hanya suku energi kinetik keluaran v^2/2g)
+    Q_ideal_analitik = np.sqrt(
+        (cfg["H0"] - cfg["delta_z"])
+        / (cfg["a"] + 8.0 / ((np.pi**2) * cfg["g"] * (D_base**4)))
+    )
+    res_ideal = cari_titik_operasi(
+        D_base, N_base, cfg, f_override=0.0, K_minor_override=1.0
+    )
+    galat_ideal = abs(res_ideal["Q_op_m3s"] - Q_ideal_analitik) / Q_ideal_analitik * 100.0
+    print(
+        f"[1] Batas Ideal Tanpa Gesekan (dengan v^2/2g keluaran):\n"
+        f"    Analitik : {Q_ideal_analitik * 60000:.6f} L/menit ({Q_ideal_analitik:.6e} m^3/s)\n"
+        f"    Numerik  : {res_ideal['Q_op_Lmin']:.6f} L/menit ({res_ideal['Q_op_m3s']:.6e} m^3/s)\n"
+        f"    Galat    : {galat_ideal:.10f}%"
+    )
+
+    # 2. Perbandingan Colebrook-White vs Haaland pada baseline
+    res_cb = cari_titik_operasi(D_base, N_base, cfg, use_haaland=False)
+    res_hl = cari_titik_operasi(D_base, N_base, cfg, use_haaland=True)
+    galat_cb_hl = abs(res_cb["Q_op_Lmin"] - res_hl["Q_op_Lmin"]) / res_hl["Q_op_Lmin"] * 100.0
+    print(
+        f"\n[2] Perbandingan Colebrook-White vs Haaland (Baseline D={D_base} m, N_elbow={N_base}):\n"
+        f"    Colebrook : Q_op = {res_cb['Q_op_Lmin']:.4f} L/menit, H_op = {res_cb['H_op_m']:.2f} m, "
+        f"f = {res_cb['f']:.5f}, Re = {res_cb['Re']:,.0f}, iterasi = {res_cb['iter_colebrook']}\n"
+        f"    Haaland   : Q_op = {res_hl['Q_op_Lmin']:.4f} L/menit\n"
+        f"    Galat Relatif : {galat_cb_hl:.4f}%"
+    )
+
+    # 3. Verifikasi Titik Kontrol Manual pada Q_uji = 5.00e-4 m^3/s (30.0 L/menit)
+    Q_uji = 5.00e-4
+    H_pump_uji = hitung_head_pompa(Q_uji, cfg["H0"], cfg["a"])
+    H_sys_uji = hitung_head_sistem(Q_uji, D_base, N_base, cfg)
+    residual_uji = H_pump_uji - H_sys_uji
+    print(
+        f"\n[3] Verifikasi Titik Kontrol Manual (Q_uji = 30.0 L/menit = {Q_uji:.2e} m^3/s):\n"
+        f"    H_pump = {H_pump_uji:.2f} m | H_sys = {H_sys_uji:.2f} m | "
+        f"Residual F(Q_uji) = {residual_uji:+.2f} m"
+    )
+    print("=" * 78)
+
+
+# ==============================================================================
+# 7. EKSPERIMEN NUMERIK, EKSPOR CSV, & VISUALISASI GRAFIK
+# ==============================================================================
+def simpan_csv(filepath: Path, rows: list[dict], fieldnames: list[str]) -> None:
+    """Menyimpan daftar dictionary hasil simulasi ke berkas CSV."""
+    with filepath.open("w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer.writeheader()
+        for row in rows:
+            writer.writerow({k: row[k] for k in fieldnames})
+
+
+def jalankan_eksperimen(cfg: dict) -> tuple[list[dict], list[dict]]:
+    """Menjalankan Eksperimen 1 (variasi diameter) & Eksperimen 2 (variasi elbow)."""
+    hasil_diam = []
+    print("\nEKSPERIMEN 1: VARIASI DIAMETER DALAM PIPA PVC (N_elbow = 6)")
+    print("-" * 78)
+    print(f"{'Ukuran Pipa':<20} {'Q_op (L/m)':>11} {'H_op (m)':>10} {'Re':>10} {'t_isi (m)':>11} {'eta (%)':>9}")
+    for label, D_val in cfg["D_variasi"].items():
+        res = cari_titik_operasi(D_val, cfg["N_elbow_baseline"], cfg)
+        res["label"] = label
+        hasil_diam.append(res)
+        print(
+            f"{label:<20} {res['Q_op_Lmin']:>11.2f} {res['H_op_m']:>10.2f} "
+            f"{res['Re']:>10,.0f} {res['t_isi_min']:>11.2f} {res['eta_tot_persen']:>9.2f}"
+        )
+
+    hasil_elbow = []
+    print("\nEKSPERIMEN 2: VARIASI JUMLAH SAMBUNGAN ELBOW 90 DEG (D = 1/2 inci)")
+    print("-" * 78)
+    print(f"{'Jumlah Elbow':<20} {'Q_op (L/m)':>11} {'H_op (m)':>10} {'t_isi (m)':>11} {'E (kWh)':>10} {'eta (%)':>9}")
+    for n_elb in cfg["N_elbow_variasi"]:
+        res = cari_titik_operasi(cfg["D_baseline"], n_elb, cfg)
+        res["label"] = f"{n_elb} buah (sum K = {res['sum_K']:.1f})"
+        hasil_elbow.append(res)
+        print(
+            f"{res['label']:<20} {res['Q_op_Lmin']:>11.2f} {res['H_op_m']:>10.2f} "
+            f"{res['t_isi_min']:>11.2f} {res['E_listrik_kWh']:>10.4f} {res['eta_tot_persen']:>9.2f}"
+        )
+
+    return hasil_diam, hasil_elbow
+
+
+def buat_grafik(
+    cfg: dict, hasil_diam: list[dict], hasil_elbow: list[dict], out_dir: Path
+) -> None:
+    """Menghasilkan 3 grafik berlabel lengkap dengan satuan ke direktori output."""
+    plt.rcParams.update({"font.size": 10, "axes.grid": True, "grid.alpha": 0.3})
+
+    # --- Grafik 1: Kurva Pompa vs Kurva Sistem & Titik Operasi ---
+    fig, ax = plt.subplots(figsize=(8.2, 5.0), dpi=150)
+    Q_max_plot = np.sqrt(cfg["H0"] / cfg["a"])
+    Q_grid_m3s = np.linspace(1e-5, Q_max_plot, 150)
+    Q_grid_Lmin = Q_grid_m3s * 60000.0
+    H_pump_curve = [hitung_head_pompa(q, cfg["H0"], cfg["a"]) for q in Q_grid_m3s]
+
+    ax.plot(
+        Q_grid_Lmin,
+        H_pump_curve,
+        color="#164276",
+        linewidth=2.4,
+        label=r"Kurva Pompa $H_{\mathrm{pump}}(Q) = H_0 - aQ^2$",
+    )
+    ax.axhline(
+        cfg["delta_z"],
+        color="gray",
+        linestyle="--",
+        linewidth=1.2,
+        label=rf"$Head$ Statis $\Delta z = {cfg['delta_z']:.1f}\ \mathrm{{m}}$",
+    )
+
+    colors = ["#d85520", "#00796b", "#7b1fa2"]
+    markers = ["o", "s", "^"]
+    for res, col, mk in zip(hasil_diam, colors, markers):
+        H_sys_curve = [
+            hitung_head_sistem(q, res["D_m"], cfg["N_elbow_baseline"], cfg)
+            for q in Q_grid_m3s
+        ]
+        ax.plot(Q_grid_Lmin, H_sys_curve, color=col, linewidth=1.7, label=f"$H_{{sys}}$ ({res['label']})")
+        ax.scatter(res["Q_op_Lmin"], res["H_op_m"], color=col, marker=mk, s=70, zorder=5)
+        ax.annotate(
+            f"({res['Q_op_Lmin']:.2f}; {res['H_op_m']:.2f})",
+            xy=(res["Q_op_Lmin"], res["H_op_m"]),
+            xytext=(6, 7),
+            textcoords="offset points",
+            fontsize=8.5,
+            color=col,
+            fontweight="bold",
+        )
+
+    ax.set_xlim(0, Q_max_plot * 60000.0 * 1.02)
+    ax.set_ylim(0, cfg["H0"] + 2.0)
+    ax.set_xlabel("Debit Aliran $Q$ (L/menit)")
+    ax.set_ylabel("Head Pompa / Sistem $H$ (m)")
+    ax.set_title("Pergeseran Titik Operasi Pompa pada Variasi Diameter Pipa PVC ($N_{\\mathrm{elbow}} = 6$)")
+    ax.legend(loc="lower left", fontsize=8.5, framealpha=0.92)
+    fig.tight_layout()
+    fig.savefig(out_dir / "grafik_1_kurva_titik_operasi.png")
+    plt.close(fig)
+
+    # --- Grafik 2: Pengaruh Variasi Diameter Pipa ---
+    fig, ax = plt.subplots(figsize=(8.2, 4.8), dpi=150)
+    labels_d = [r["label"] for r in hasil_diam]
+    x = np.arange(len(labels_d))
+    width = 0.25
+
+    q_vals = [r["Q_op_Lmin"] for r in hasil_diam]
+    t_vals = [r["t_isi_min"] for r in hasil_diam]
+    eta_vals = [r["eta_tot_persen"] for r in hasil_diam]
+
+    b1 = ax.bar(x - width, q_vals, width, label=r"$Q_{\mathrm{op}}$ (L/menit)", color="#164276")
+    b2 = ax.bar(x, t_vals, width, label=r"$t_{\mathrm{isi}}$ (menit)", color="#d85520")
+    b3 = ax.bar(x + width, eta_vals, width, label=r"$\eta_{\mathrm{tot}}$ (%)", color="#00796b")
+
+    for bars in (b1, b2, b3):
+        for bar in bars:
+            h = bar.get_height()
+            ax.annotate(
+                f"{h:.2f}",
+                xy=(bar.get_x() + bar.get_width() / 2, h),
+                xytext=(0, 3),
+                textcoords="offset points",
+                ha="center",
+                va="bottom",
+                fontsize=8,
+            )
+
+    ax.set_xticks(x)
+    ax.set_xticklabels(labels_d)
+    ax.set_ylim(0, 108)
+    ax.set_xlabel("Ukuran Diameter Dalam Pipa PVC ($D$)")
+    ax.set_ylabel("Nilai Kinerja")
+    ax.set_title("Pengaruh Diameter Pipa PVC terhadap Debit, Waktu Pengisian, dan Efisiensi", pad=28)
+    ax.legend(loc="lower center", bbox_to_anchor=(0.5, 1.01), ncol=3, fontsize=9)
+    fig.tight_layout()
+    fig.savefig(out_dir / "grafik_2_variasi_diameter.png")
+    plt.close(fig)
+
+    # --- Grafik 3: Pengaruh Variasi Jumlah Elbow 90 deg ---
+    fig, ax1 = plt.subplots(figsize=(8.2, 4.8), dpi=150)
+    n_vals = [r["N_elbow"] for r in hasil_elbow]
+    q_elb = [r["Q_op_Lmin"] for r in hasil_elbow]
+    eta_elb = [r["eta_tot_persen"] for r in hasil_elbow]
+    e_elb = [r["E_listrik_kWh"] for r in hasil_elbow]
+
+    l1 = ax1.plot(n_vals, q_elb, "o-", color="#164276", linewidth=2, label=r"$Q_{\mathrm{op}}$ (L/menit) [kiri]")
+    l2 = ax1.plot(n_vals, eta_elb, "s-", color="#00796b", linewidth=2, label=r"$\eta_{\mathrm{tot}}$ (%) [kiri]")
+    ax1.set_xticks(n_vals)
+    ax1.set_ylim(25, 92)
+    ax1.set_xlabel(r"Jumlah Sambungan Elbow $90^\circ$ ($N_{\mathrm{elbow}}$, buah)")
+    ax1.set_ylabel(r"Debit $Q_{\mathrm{op}}$ (L/menit) & Efisiensi $\eta_{\mathrm{tot}}$ (%)")
+
+    ax2 = ax1.twinx()
+    ax2.grid(False)
+    l3 = ax2.plot(n_vals, e_elb, "^--", color="#d85520", linewidth=2, label=r"$E_{\mathrm{listrik}}$ (kWh) [kanan]")
+    ax2.set_ylim(0.058, 0.070)
+    ax2.set_ylabel(r"Energi Listrik $E_{\mathrm{listrik}}$ (kWh)", color="#d85520")
+    ax2.tick_params(axis="y", labelcolor="#d85520")
+
+    lines = l1 + l2 + l3
+    labels_leg = [l.get_label() for l in lines]
+    ax1.legend(lines, labels_leg, loc="lower center", bbox_to_anchor=(0.5, 1.01), ncol=3, fontsize=8.5, framealpha=0.92)
+    ax1.set_title(r"Pengaruh Jumlah Elbow $90^\circ$ terhadap Debit, Efisiensi, dan Energi ($D = 1/2$ inci)", pad=28)
+    fig.tight_layout()
+    fig.savefig(out_dir / "grafik_3_variasi_elbow.png")
+    plt.close(fig)
+
+
+# ==============================================================================
+# 8. FUNGSI UTAMA
+# ==============================================================================
+def main() -> None:
+    out_dir = Path(CONFIG["output_dir"])
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    jalankan_verifikasi(CONFIG)
+    hasil_diam, hasil_elbow = jalankan_eksperimen(CONFIG)
+
+    kolom_csv = [
+        "label",
+        "D_m",
+        "N_elbow",
+        "Q_op_Lmin",
+        "H_op_m",
+        "v_ms",
+        "Re",
+        "f",
+        "iter_colebrook",
+        "sum_K",
+        "fraksi_mayor_persen",
+        "t_isi_min",
+        "P_hid_W",
+        "eta_tot_persen",
+        "E_listrik_kWh",
+    ]
+    simpan_csv(out_dir / "hasil_eksperimen_diameter.csv", hasil_diam, kolom_csv)
+    simpan_csv(out_dir / "hasil_eksperimen_elbow.csv", hasil_elbow, kolom_csv)
+    buat_grafik(CONFIG, hasil_diam, hasil_elbow, out_dir)
+
+    print(f"\nSelesai! Berkas CSV dan 3 grafik tersimpan di folder: {out_dir.resolve()}")
+
+
+if __name__ == "__main__":
+    main()
